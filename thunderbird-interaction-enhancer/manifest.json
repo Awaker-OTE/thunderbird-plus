@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Thunderbird Plus",
-  "description": "跨邮箱未读邮件面板，双击标签页关闭标签，AI 邮件翻译，左侧备忘录",
+  "description": "跨邮箱未读邮件面板，双击标签页关闭标签，AI 邮件翻译与写信助手，左侧备忘录",
   "version": "4.25",
   "author": "AwakerOTE",
   "icons": {
@@ -19,10 +19,11 @@
     }
   },
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["compose/compose-core.js", "background.js"]
   },
   "permissions": [
     "storage",
+    "compose",
     "messagesRead",
     "messagesUpdate",
     "messagesModify",
@@ -73,6 +74,14 @@
         "scopes": ["addon_parent"],
         "paths": [["doubleClickCloseTab"]],
         "script": "implementation.js"
+      }
+    },
+    "composeAssistant": {
+      "schema": "compose/compose-schema.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "paths": [["composeAssistant"]],
+        "script": "compose/compose-implementation.js"
       }
     }
   }

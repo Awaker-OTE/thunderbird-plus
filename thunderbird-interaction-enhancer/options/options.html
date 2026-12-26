@@ -58,6 +58,15 @@
       <p class="hint" id="modelHint">Ollama 默认模型: llama3.1</p>
     </div>
 
+    <div class="section" id="composeModelSection">
+      <label for="composeModel">写信 / 对话模型（可选）：</label>
+      <select id="composeModel">
+        <option value="">自动复用上方模型</option>
+      </select>
+      <input type="text" id="composeModelManual" placeholder="或手动输入写信模型名称（留空自动复用）" style="margin-top: 8px;">
+      <p class="hint" id="composeModelHint">留空时复用上方模型；若上方为翻译专用模型将自动切换至对话模型</p>
+    </div>
+
     <div class="section">
       <label for="targetLang">目标翻译语言：</label>
       <select id="targetLang">
@@ -87,6 +96,7 @@
     <div id="status"></div>
   </div>
 
+  <script src="../compose/compose-core.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

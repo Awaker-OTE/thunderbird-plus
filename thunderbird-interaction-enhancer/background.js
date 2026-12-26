@@ -13,6 +13,9 @@ if (!extensionApi) {
 extensionApi.doubleClickCloseTab?.init?.().catch(error => {
   console.error("Failed to initialize Thunderbird Plus window helpers:", error);
 });
+extensionApi.composeAssistant?.init?.().catch(error => {
+  console.error("Failed to initialize Compose AI assistant:", error);
+});
 registerNotesSpace().catch(error => {
   console.error("Failed to register notes space:", error);
 });
@@ -102,6 +105,53 @@ createMenuItem({
   contexts: ["all"],
   documentUrlPatterns: ["moz-extension://*/notes/notes.html"]
 });
+createMenuItem({
+  id: "compose-ai-root",
+  title: "AI 写信",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-polish",
+  parentId: "compose-ai-root",
+  title: "润色选中",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-formal",
+  parentId: "compose-ai-root",
+  title: "更正式",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-concise",
+  parentId: "compose-ai-root",
+  title: "更简洁",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-tactful",
+  parentId: "compose-ai-root",
+  title: "更委婉",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-translate-en",
+  parentId: "compose-ai-root",
+  title: "译为英文",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-translate-zh",
+  parentId: "compose-ai-root",
+  title: "译为中文",
+  contexts: ["compose_body"]
+});
+createMenuItem({
+  id: "compose-ai-discuss",
+  parentId: "compose-ai-root",
+  title: "在助手中讨论",
+  contexts: ["compose_body"]
+});
 
 extensionApi.menus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "open-settings") {
@@ -168,6 +218,10 @@ extensionApi.menus.onClicked.addListener((info, tab) => {
       action: "executeNativeMenuAction",
       menuItemId: info.menuItemId
     }).catch(() => {});
+  } else if (typeof info.menuItemId === "string" && info.menuItemId.startsWith("compose-ai-")) {
+    handleComposeContextMenuAction(info, tab).catch(error => {
+      console.error("Compose AI context menu failed:", error);
+    });
   }
 });
 
@@ -530,6 +584,35 @@ extensionApi.runtime.onMessage.addListener((request, sender, sendResponse) => {
       .then(note => sendResponse({ success: true, note }))
       .catch(error => sendResponse({ success: false, error: error.message }));
     return true;
+  } else if (request.action === "composeGetContext") {
+    getComposeAssistantContext(request.tabId, request.winId)
+      .then(context => sendResponse({ success: true, context }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  } else if (request.action === "composeGetThreadHistory") {
+    getComposeThreadHistory(request.tabId, request.relatedMessageId)
+      .then(result => sendResponse({ success: true, ...result }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  } else if (request.action === "composeSearchNotes") {
+    searchNotesForCompose(request.query || "")
+      .then(notes => sendResponse({ success: true, notes }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  } else if (request.action === "composeApplyFallback") {
+    applyComposeTextFallback(request.tabId, request)
+      .then(result => sendResponse({ success: true, ...result }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  } else if (request.action === "composeOpenOptions") {
+    openOptionsPage();
+    sendResponse({ success: true });
+    return false;
+  } else if (request.action === "composeDispatchCommand") {
+    dispatchComposeCommandToSidebar(request.tabId, request.winId, request.payload)
+      .then(() => sendResponse({ success: true }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
   }
 });
 
@@ -630,6 +713,9 @@ function uniqueValues(values) {
 }
 
 function normalizeProviderModel(provider, model) {
+  if (globalThis.ComposeCore?.normalizeProviderModel) {
+    return globalThis.ComposeCore.normalizeProviderModel(provider, model);
+  }
   const normalized = (model || "").trim();
   if (!normalized) {
     return "";
@@ -1524,7 +1610,7 @@ async function registerNotesSpace() {
 function normalizeApiUrl(apiUrl) {
   return apiUrl
     .trim()
-    .replace(/\/+(?:chat\/completions|models|responses|api\/generate|api\/tags|translate|languages)\/?$/u, "")
+    .replace(/\/+(?:chat\/completions|models|responses|api\/chat|api\/generate|api\/tags|translate|languages)\/?$/u, "")
     .replace(/\/+$/u, "");
 }
 
@@ -2155,4 +2241,772 @@ function extractResponsesText(data) {
   }
 
   return data?.choices?.[0]?.message?.content || data?.text || "";
+}
+
+// ===========================================================================
+// Compose AI Assistant: context aggregation, thread history, notes & streaming
+// ===========================================================================
+
+const COMPOSE_STREAM_IDLE_TIMEOUT_MS = 90000;
+const COMPOSE_MENU_ACTION_MAP = {
+  "compose-ai-polish": { mode: "polish", preset: "polish" },
+  "compose-ai-formal": { mode: "polish", preset: "formal" },
+  "compose-ai-concise": { mode: "polish", preset: "concise" },
+  "compose-ai-tactful": { mode: "polish", preset: "tactful" },
+  "compose-ai-translate-en": { mode: "polish", preset: "translate_en" },
+  "compose-ai-translate-zh": { mode: "polish", preset: "translate_zh" },
+  "compose-ai-discuss": { mode: "discuss", preset: "discuss_selection" }
+};
+
+const composeSidebarPorts = new Map();
+const pendingComposeCommands = new Map();
+
+function formatComposeAddressList(value) {
+  if (!value) {
+    return "";
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map(item => (typeof item === "string" ? item : item?.name || item?.email || ""))
+      .filter(Boolean)
+      .join(", ");
+  }
+  return String(value);
+}
+
+function serializeNoteForCompose(note, isRelated = false) {
+  const bodyText = String(note?.bodyText || htmlToText(note?.body || "")).trim();
+  const excerpt = bodyText.length > 160 ? `${bodyText.slice(0, 160).trimEnd()}…` : bodyText;
+  return {
+    id: note.id,
+    title: note.title || "新建备忘录",
+    updatedAt: note.updatedAt || note.createdAt || "",
+    bodyText: bodyText.slice(0, 6000),
+    excerpt,
+    isRelated
+  };
+}
+
+async function handleComposeContextMenuAction(info, tab) {
+  const mapped = COMPOSE_MENU_ACTION_MAP[info.menuItemId];
+  if (!mapped) {
+    return;
+  }
+
+  let tabId = tab?.id ?? null;
+  if (tabId === null && extensionApi.tabs?.query) {
+    const composeTabs = await extensionApi.tabs.query({ type: "messageCompose", active: true }).catch(() => []);
+    tabId = composeTabs?.[0]?.id ?? null;
+  }
+
+  const payload = {
+    source: "context_menu",
+    mode: mapped.mode,
+    preset: mapped.preset,
+    selectionText: String(info.selectionText || "").trim(),
+    timestamp: Date.now()
+  };
+
+  let result = null;
+  if (tabId !== null && extensionApi.composeAssistant?.openSidebar) {
+    result = await extensionApi.composeAssistant.openSidebar(tabId);
+  }
+  await dispatchComposeCommandToSidebar(
+    result?.tabId ?? tabId,
+    result?.winId ?? null,
+    payload
+  );
+}
+
+async function dispatchComposeCommandToSidebar(tabId, winId, payload) {
+  if (!payload) {
+    return;
+  }
+
+  let delivered = false;
+  for (const entry of composeSidebarPorts.values()) {
+    const matchByWin = winId && entry.winId && String(entry.winId) === String(winId);
+    const matchByTab = tabId !== null && tabId !== undefined && entry.tabId !== null && Number(entry.tabId) === Number(tabId);
+    if (matchByWin || matchByTab) {
+      try {
+        entry.port.postMessage({ type: "command", payload });
+        delivered = true;
+      } catch {
+        // Ignore stale port
+      }
+    }
+  }
+
+  if (!delivered) {
+    if (winId) {
+      pendingComposeCommands.set(`win:${winId}`, payload);
+    }
+    if (tabId !== null && tabId !== undefined) {
+      pendingComposeCommands.set(`tab:${tabId}`, payload);
+    }
+  }
+}
+
+async function resolveComposeTabId(tabId, winId) {
+  if (tabId !== null && tabId !== undefined && Number.isFinite(Number(tabId))) {
+    return Number(tabId);
+  }
+
+  if (winId && extensionApi.composeAssistant?.getEditorState) {
+    const state = await extensionApi.composeAssistant.getEditorState(String(winId)).catch(() => null);
+    if (state?.tabId !== null && state?.tabId !== undefined) {
+      return Number(state.tabId);
+    }
+  }
+
+  if (extensionApi.tabs?.query) {
+    const activeCompose = await extensionApi.tabs.query({ type: "messageCompose", active: true }).catch(() => []);
+    if (activeCompose?.[0]?.id !== undefined) {
+      return activeCompose[0].id;
+    }
+    const anyCompose = await extensionApi.tabs.query({ type: "messageCompose" }).catch(() => []);
+    if (anyCompose?.[0]?.id !== undefined) {
+      return anyCompose[0].id;
+    }
+  }
+
+  return null;
+}
+
+async function loadMessageDetailsWithText(messageId) {
+  if (messageId === null || messageId === undefined) {
+    return null;
+  }
+
+  const header = await extensionApi.messages.get(messageId).catch(() => null);
+  const full = await extensionApi.messages.getFull(messageId).catch(() => null);
+  if (!header && !full) {
+    return null;
+  }
+
+  const text = full ? extractTextContent(full) : "";
+  const rawHeaders = full?.headers || {};
+  return {
+    id: header?.id ?? messageId,
+    headerMessageId: header?.headerMessageId || "",
+    subject: header?.subject || "",
+    author: header?.author || "",
+    recipients: formatComposeAddressList(header?.recipients),
+    date: header?.date ? formatNoteDateTime(header.date) : "",
+    timestamp: header?.date ? new Date(header.date).getTime() : 0,
+    text,
+    references: rawHeaders.references || [],
+    inReplyTo: rawHeaders["in-reply-to"] || [],
+    header
+  };
+}
+
+async function getComposeSettingsSnapshot() {
+  const settings = await extensionApi.storage.local.get([
+    "provider",
+    "apiUrl",
+    "apiKey",
+    "model",
+    "composeModel",
+    "targetLang"
+  ]);
+  const provider = settings.provider || "ollama";
+  const resolved = globalThis.ComposeCore.resolveComposeModel(settings, "");
+  const presetModels = globalThis.ComposeCore.getComposeModelPresets(provider);
+  const modelOptions = globalThis.ComposeCore.uniqueValues([
+    resolved.ok ? resolved.model : "",
+    settings.composeModel ? normalizeProviderModel(provider, settings.composeModel) : "",
+    settings.model && !globalThis.ComposeCore.isVolcanoTranslationModel(settings.model)
+      ? normalizeProviderModel(provider, settings.model)
+      : "",
+    ...presetModels
+  ]);
+
+  return {
+    provider,
+    resolved,
+    modelOptions,
+    hasApiKey: Boolean(settings.apiKey),
+    composeModel: settings.composeModel || "",
+    sharedModel: settings.model || ""
+  };
+}
+
+async function getComposeAssistantContext(tabId, winId) {
+  const resolvedTabId = await resolveComposeTabId(tabId, winId);
+  let composeDetails = null;
+
+  if (resolvedTabId !== null && extensionApi.compose?.getComposeDetails) {
+    composeDetails = await extensionApi.compose.getComposeDetails(resolvedTabId).catch(() => null);
+  }
+
+  const relatedMessageId = composeDetails?.relatedMessageId ?? null;
+  const originalMessage = relatedMessageId !== null
+    ? await loadMessageDetailsWithText(relatedMessageId)
+    : null;
+
+  let relatedNotes = [];
+  if (originalMessage?.header) {
+    const found = await findRelatedNotesForMessage(originalMessage.header).catch(() => []);
+    relatedNotes = found.map(note => serializeNoteForCompose(note, true));
+  }
+
+  const aiSettings = await getComposeSettingsSnapshot();
+
+  return {
+    tabId: resolvedTabId,
+    compose: {
+      type: composeDetails?.type || "new",
+      from: composeDetails?.from || "",
+      to: formatComposeAddressList(composeDetails?.to),
+      cc: formatComposeAddressList(composeDetails?.cc),
+      subject: composeDetails?.subject || "",
+      isPlainText: Boolean(composeDetails?.isPlainText),
+      relatedMessageId
+    },
+    originalMessage: originalMessage
+      ? {
+          id: originalMessage.id,
+          headerMessageId: originalMessage.headerMessageId,
+          subject: originalMessage.subject,
+          author: originalMessage.author,
+          recipients: originalMessage.recipients,
+          date: originalMessage.date,
+          text: originalMessage.text
+        }
+      : null,
+    relatedNotes,
+    aiSettings
+  };
+}
+
+function extractMessageIdSet(values) {
+  const result = new Set();
+  for (const raw of values || []) {
+    const matches = String(raw || "").match(/<[^>]+>/g);
+    if (matches) {
+      for (const item of matches) {
+        result.add(item.slice(1, -1).trim().toLowerCase());
+      }
+    } else {
+      const cleaned = String(raw || "").trim().replace(/^<|>$/g, "").toLowerCase();
+      if (cleaned) {
+        result.add(cleaned);
+      }
+    }
+  }
+  return result;
+}
+
+async function getComposeThreadHistory(tabId, relatedMessageIdInput) {
+  let relatedMessageId = relatedMessageIdInput ?? null;
+  if (relatedMessageId === null && tabId !== null && tabId !== undefined && extensionApi.compose?.getComposeDetails) {
+    const details = await extensionApi.compose.getComposeDetails(Number(tabId)).catch(() => null);
+    relatedMessageId = details?.relatedMessageId ?? null;
+  }
+
+  if (relatedMessageId === null) {
+    return { messages: [], relatedNotes: [] };
+  }
+
+  const original = await loadMessageDetailsWithText(relatedMessageId);
+  if (!original) {
+    return { messages: [], relatedNotes: [] };
+  }
+
+  const cleanSubject = globalThis.ComposeCore.normalizeThreadSubject(original.subject);
+  const referenceIds = extractMessageIdSet([
+    ...(original.references || []),
+    ...(original.inReplyTo || []),
+    original.headerMessageId
+  ]);
+
+  const candidates = [];
+  const seenIds = new Set([String(original.id)]);
+  if (cleanSubject && extensionApi.messages?.query) {
+    let page = await extensionApi.messages.query({ subject: cleanSubject }).catch(() => null);
+    let pageCount = 0;
+    while (page && pageCount < 3) {
+      pageCount += 1;
+      for (const msg of page.messages || []) {
+        const key = String(msg.id);
+        if (seenIds.has(key)) {
+          continue;
+        }
+        const msgSubject = globalThis.ComposeCore.normalizeThreadSubject(msg.subject);
+        const msgHeaderId = String(msg.headerMessageId || "").trim().toLowerCase();
+        if (msgSubject === cleanSubject || (msgHeaderId && referenceIds.has(msgHeaderId))) {
+          seenIds.add(key);
+          candidates.push(msg);
+        }
+      }
+
+      if (!page.id || pageCount >= 3 || candidates.length >= 25 || !extensionApi.messages.continueList) {
+        if (page.id && extensionApi.messages.abortList) {
+          extensionApi.messages.abortList(page.id).catch(() => {});
+        }
+        break;
+      }
+      page = await extensionApi.messages.continueList(page.id).catch(() => null);
+    }
+  }
+
+  candidates.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+  const topCandidates = candidates.slice(0, 5).reverse();
+
+  const threadMessages = [];
+  const relatedNotesMap = new Map();
+
+  for (const item of topCandidates) {
+    const detailed = await loadMessageDetailsWithText(item.id);
+    if (!detailed) {
+      continue;
+    }
+    threadMessages.push({
+      id: detailed.id,
+      subject: detailed.subject,
+      author: detailed.author,
+      date: detailed.date,
+      text: detailed.text
+    });
+
+    if (detailed.header) {
+      const notes = await findRelatedNotesForMessage(detailed.header).catch(() => []);
+      for (const note of notes) {
+        if (!relatedNotesMap.has(note.id)) {
+          relatedNotesMap.set(note.id, serializeNoteForCompose(note, true));
+        }
+      }
+    }
+  }
+
+  return {
+    messages: threadMessages,
+    relatedNotes: [...relatedNotesMap.values()]
+  };
+}
+
+async function searchNotesForCompose(query) {
+  const db = await openNotesDatabase();
+  await ensureNotesDefaultFolder(db);
+
+  const transaction = db.transaction("notes", "readonly");
+  const allNotes = await requestToPromise(transaction.objectStore("notes").getAll());
+  await transactionDone(transaction);
+  db.close();
+
+  const keyword = String(query || "").trim().toLowerCase();
+  return allNotes
+    .filter(note => !note.deletedAt)
+    .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))
+    .map(note => serializeNoteForCompose(note, false))
+    .filter(note => {
+      if (!keyword) {
+        return true;
+      }
+      return (
+        note.title.toLowerCase().includes(keyword) ||
+        note.bodyText.toLowerCase().includes(keyword)
+      );
+    })
+    .slice(0, 30);
+}
+
+async function applyComposeTextFallback(tabId, request) {
+  const resolvedTabId = await resolveComposeTabId(tabId, request.winId);
+  if (resolvedTabId === null || !extensionApi.compose?.getComposeDetails || !extensionApi.compose?.setComposeDetails) {
+    throw new Error("无法访问撰写窗口接口");
+  }
+
+  const mode = request.mode || "insert_cursor";
+  const text = String(request.text || "").trim();
+
+  if (mode === "apply_subject") {
+    await extensionApi.compose.setComposeDetails(resolvedTabId, { subject: text });
+    return { applied: true, mode };
+  }
+
+  const details = await extensionApi.compose.getComposeDetails(resolvedTabId);
+  const isPlainText = Boolean(details.isPlainText);
+
+  if (isPlainText) {
+    const currentPlain = String(details.plainTextBody || "");
+    const { draft, trailing } = globalThis.ComposeCore.splitDraftAndTrailing(currentPlain);
+    let nextPlain = "";
+    if (mode === "replace_draft") {
+      nextPlain = globalThis.ComposeCore.mergeDraftWithTrailing(text, trailing);
+    } else {
+      const combinedDraft = draft ? `${text}\n\n${draft}` : text;
+      nextPlain = globalThis.ComposeCore.mergeDraftWithTrailing(combinedDraft, trailing);
+    }
+    await extensionApi.compose.setComposeDetails(resolvedTabId, { plainTextBody: nextPlain });
+    return { applied: true, mode, fallback: true };
+  }
+
+  const currentHtml = String(details.body || "");
+  const insertHtml = globalThis.ComposeCore.plainTextToComposeHtml(text);
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(currentHtml || "<html><body></body></html>", "text/html");
+  const body = doc.body;
+  const rawAnchor = body.querySelector(
+    ".moz-cite-prefix, blockquote[type='cite'], .moz-forward-container, .moz-signature"
+  );
+  let trailingAnchor = rawAnchor;
+  while (trailingAnchor && trailingAnchor.parentNode && trailingAnchor.parentNode !== body) {
+    trailingAnchor = trailingAnchor.parentNode;
+  }
+  if (trailingAnchor && trailingAnchor.parentNode !== body) {
+    trailingAnchor = null;
+  }
+
+  if (mode === "replace_draft") {
+    while (body.firstChild && body.firstChild !== trailingAnchor) {
+      body.removeChild(body.firstChild);
+    }
+  }
+
+  const wrapper = doc.createElement("div");
+  wrapper.innerHTML = insertHtml;
+  const fragment = doc.createDocumentFragment();
+  while (wrapper.firstChild) {
+    fragment.appendChild(wrapper.firstChild);
+  }
+
+  if (trailingAnchor && trailingAnchor.parentNode === body) {
+    body.insertBefore(fragment, trailingAnchor);
+  } else if (body.firstChild) {
+    body.insertBefore(fragment, body.firstChild);
+  } else {
+    body.appendChild(fragment);
+  }
+
+  await extensionApi.compose.setComposeDetails(resolvedTabId, {
+    body: `<!DOCTYPE html>${doc.documentElement.outerHTML}`
+  });
+  return { applied: true, mode, fallback: true };
+}
+
+async function streamComposeChat({ messages, overrideModel, signal, onDelta }) {
+  const settings = await extensionApi.storage.local.get([
+    "provider",
+    "apiUrl",
+    "apiKey",
+    "model",
+    "composeModel"
+  ]);
+
+  const resolved = globalThis.ComposeCore.resolveComposeModel(settings, overrideModel || "");
+  if (!resolved.ok) {
+    const err = new Error(resolved.error);
+    err.code = resolved.code;
+    throw err;
+  }
+
+  const { provider, apiUrl, apiKey, model } = resolved;
+  let idleTimer = null;
+  const internalController = new AbortController();
+  const resetIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(() => {
+      const timeoutError = new Error("AI 响应超时，请稍后重试");
+      timeoutError.timedOut = true;
+      internalController.abort(timeoutError);
+    }, COMPOSE_STREAM_IDLE_TIMEOUT_MS);
+  };
+
+  const onExternalAbort = () => {
+    const cancelError = new Error("已停止生成");
+    cancelError.userAborted = true;
+    internalController.abort(cancelError);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      const err = new Error("已停止生成");
+      err.aborted = true;
+      throw err;
+    }
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  resetIdleTimer();
+
+  try {
+    let response;
+    if (provider === "ollama") {
+      response = await fetch(buildApiUrl(apiUrl, "/api/chat"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model,
+          messages,
+          stream: true,
+          options: { temperature: 0.4 }
+        }),
+        signal: internalController.signal
+      });
+    } else {
+      const headers = { "Content-Type": "application/json" };
+      if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+      response = await fetch(buildApiUrl(apiUrl, "/chat/completions"), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: 0.4,
+          stream: true
+        }),
+        signal: internalController.signal
+      });
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => "");
+      throw new Error(`AI 接口错误 (${response.status}): ${errorText || response.statusText}`);
+    }
+
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    let fullText = "";
+
+    // Non-streaming JSON fallback if proxy ignores stream:true
+    if (provider !== "ollama" && contentType.includes("application/json") && !contentType.includes("event-stream")) {
+      const data = await response.json();
+      fullText = String(data?.choices?.[0]?.message?.content || data?.text || "");
+      if (fullText) {
+        onDelta(fullText);
+      }
+      return { fullText, model, resolved };
+    }
+
+    if (!response.body || !response.body.getReader) {
+      const raw = await response.text();
+      fullText = raw;
+      if (fullText) {
+        onDelta(fullText);
+      }
+      return { fullText, model, resolved };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let streamFinished = false;
+
+    while (!streamFinished) {
+      const { done, value } = await reader.read();
+      resetIdleTimer();
+      if (done) {
+        break;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || "";
+
+      for (const line of lines) {
+        const parsed = provider === "ollama"
+          ? globalThis.ComposeCore.parseOllamaStreamLine(line)
+          : globalThis.ComposeCore.parseOpenAISseLine(line);
+        if (!parsed) {
+          continue;
+        }
+        if (parsed.error) {
+          throw new Error(parsed.error);
+        }
+        if (parsed.delta) {
+          fullText += parsed.delta;
+          onDelta(parsed.delta);
+        }
+        if (parsed.done) {
+          streamFinished = true;
+          break;
+        }
+      }
+    }
+
+    if (streamFinished) {
+      await reader.cancel().catch(() => {});
+    } else if (buffer.trim()) {
+      const parsed = provider === "ollama"
+        ? globalThis.ComposeCore.parseOllamaStreamLine(buffer)
+        : globalThis.ComposeCore.parseOpenAISseLine(buffer);
+      if (parsed?.error) {
+        throw new Error(parsed.error);
+      }
+      if (parsed?.delta) {
+        fullText += parsed.delta;
+        onDelta(parsed.delta);
+      }
+    }
+
+    return { fullText, model, resolved };
+  } catch (error) {
+    if (internalController.signal.aborted) {
+      const reason = internalController.signal.reason;
+      const err = new Error(reason instanceof Error ? reason.message : "已停止生成");
+      if (reason?.timedOut) {
+        err.timedOut = true;
+      } else {
+        err.aborted = true;
+      }
+      throw err;
+    }
+    throw error;
+  } finally {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+if (extensionApi.composeAssistant?.onSidebarCommand) {
+  extensionApi.composeAssistant.onSidebarCommand.addListener(detail => {
+    if (!detail?.payload) {
+      return;
+    }
+    dispatchComposeCommandToSidebar(detail.tabId, detail.winId, detail.payload).catch(error => {
+      console.error("Dispatch sidebar command failed:", error);
+    });
+  });
+}
+
+if (extensionApi.composeAssistant?.onSelectionChanged) {
+  extensionApi.composeAssistant.onSelectionChanged.addListener(detail => {
+    if (!detail) {
+      return;
+    }
+    for (const entry of composeSidebarPorts.values()) {
+      const matchByWin = detail.winId && entry.winId && String(entry.winId) === String(detail.winId);
+      const matchByTab = detail.tabId !== null && detail.tabId !== undefined && entry.tabId !== null && Number(entry.tabId) === Number(detail.tabId);
+      if (matchByWin || matchByTab) {
+        try {
+          entry.port.postMessage({
+            type: "selection",
+            selectionText: String(detail.selectionText || "")
+          });
+        } catch {}
+      }
+    }
+  });
+}
+
+if (extensionApi.runtime?.onConnect) {
+  extensionApi.runtime.onConnect.addListener(port => {
+    if (port.name !== "compose-ai-stream") {
+      return;
+    }
+
+    let portKey = null;
+    let activeController = null;
+    let disconnected = false;
+
+    const safePost = message => {
+      if (disconnected) {
+        return;
+      }
+      try {
+        port.postMessage(message);
+      } catch {
+        // Port already closed
+      }
+    };
+
+    port.onDisconnect.addListener(() => {
+      disconnected = true;
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+      if (portKey && composeSidebarPorts.get(portKey)?.port === port) {
+        composeSidebarPorts.delete(portKey);
+      }
+    });
+
+    port.onMessage.addListener(message => {
+      if (!message || typeof message !== "object") {
+        return;
+      }
+
+      if (message.type === "register") {
+        const winId = message.winId ? String(message.winId) : "";
+        const tabId = message.tabId !== null && message.tabId !== undefined ? Number(message.tabId) : null;
+        portKey = winId ? `win:${winId}` : `tab:${tabId ?? Date.now()}`;
+        composeSidebarPorts.set(portKey, { port, winId, tabId });
+
+        const pendingWin = winId ? pendingComposeCommands.get(`win:${winId}`) : null;
+        const pendingTab = tabId !== null ? pendingComposeCommands.get(`tab:${tabId}`) : null;
+        const pending = pendingWin || pendingTab;
+        if (pending) {
+          if (winId) pendingComposeCommands.delete(`win:${winId}`);
+          if (tabId !== null) pendingComposeCommands.delete(`tab:${tabId}`);
+          safePost({ type: "command", payload: pending });
+        }
+        return;
+      }
+
+      if (message.type === "abort") {
+        if (activeController) {
+          activeController.abort();
+          activeController = null;
+        }
+        return;
+      }
+
+      if (message.type === "start") {
+        if (activeController) {
+          activeController.abort();
+        }
+        const controller = new AbortController();
+        activeController = controller;
+        const requestId = message.requestId || String(Date.now());
+        const builtMessages = globalThis.ComposeCore.buildComposeMessages({
+          mode: message.mode || "draft",
+          language: message.language || "follow",
+          tone: message.tone || "professional",
+          length: message.length || "medium",
+          context: message.context || {},
+          history: message.history || [],
+          userInstruction: message.userInstruction || ""
+        });
+
+        streamComposeChat({
+          messages: builtMessages,
+          overrideModel: message.overrideModel || "",
+          signal: controller.signal,
+          onDelta: delta => {
+            safePost({ type: "delta", requestId, delta });
+          }
+        })
+          .then(({ fullText, model }) => {
+            if (activeController === controller) {
+              activeController = null;
+            }
+            const parsed = globalThis.ComposeCore.parseAssistantReply(fullText, {
+              isStreaming: false,
+              mode: message.mode || "draft"
+            });
+            safePost({ type: "done", requestId, fullText, parsed, model });
+          })
+          .catch(error => {
+            if (activeController === controller) {
+              activeController = null;
+            }
+            safePost({
+              type: "error",
+              requestId,
+              error: error?.message || "生成失败",
+              code: error?.code || "",
+              aborted: Boolean(error?.aborted)
+            });
+          });
+      }
+    });
+  });
 }

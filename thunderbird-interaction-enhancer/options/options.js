@@ -1,7 +1,8 @@
 const extensionApi = globalThis.messenger || globalThis.browser;
+const core = globalThis.ComposeCore || {};
 
-// Default configurations for each provider
-const PROVIDER_CONFIGS = {
+// Default configurations for each provider (shared with compose-core.js)
+const PROVIDER_CONFIGS = core.PROVIDER_CONFIGS || {
   ollama: {
     apiUrl: "http://localhost:11434",
     apiKey: "",
@@ -40,70 +41,26 @@ const PROVIDER_CONFIGS = {
   }
 };
 
-const MODEL_PRESETS = {
+const MODEL_PRESETS = core.MODEL_PRESETS || {
   ollama: ["llama3.1"],
-  volcano: [
-    "doubao-seed-translation-250915",
-    "doubao-seed-translation-250728",
-    "doubao-seed-2-0-lite-260428",
-    "doubao-seed-2-0-mini-260428",
-    "doubao-seed-2-0-pro-260215",
-    "doubao-seed-2-0-lite-260215",
-    "doubao-seed-2-0-mini-260215",
-    "doubao-seed-2-0-code-preview-260215",
-    "doubao-seed-1-8-251228",
-    "doubao-seed-character-251128",
-    "doubao-seed-code-preview-251028",
-    "doubao-seed-1-6-251015",
-    "doubao-seed-1-6-flash-250828",
-    "doubao-seed-1-6-flash-250715",
-    "doubao-seed-1-6-thinking-250715",
-    "doubao-seed-1-6-flash-250615",
-    "doubao-seed-1-6-vision-250815",
-    "doubao-seed-1-6-250615",
-    "doubao-1-5-pro-32k-250115",
-    "doubao-1-5-pro-32k-character-250715",
-    "doubao-1-5-lite-32k-250115",
-    "doubao-1-5-vision-pro-32k-250115",
-    "glm-4-7-251222",
-    "deepseek-v4-pro-260425",
-    "deepseek-v4-flash-260425",
-    "deepseek-v3-2-251201",
-    "deepseek-v3-1-terminus",
-    "deepseek-v3-241226",
-    "deepseek-r1-250120",
-    "deepseek-r1-distill-qwen-32b-250120",
-    "deepseek-r1-distill-qwen-37b-250120",
-    "kimi-k2-250905",
-    "kimi-k2-250711"
-  ],
+  volcano: [],
   aliyun: ["qwen-plus", "qwen-turbo", "qwen-max"],
   custom: []
 };
 
-const MODEL_ALIASES = {
-  volcano: {
-    "doubao-pro-32k": "doubao-1-5-pro-32k-250115",
-    "doubao-seed-translation": "doubao-seed-translation-250915",
-    "doubao-1.5-pro-32k": "doubao-1-5-pro-32k-250115",
-    "doubao-1.5-lite-32k": "doubao-1-5-lite-32k-250115",
-    "doubao-seed-1.6-flash": "doubao-seed-1-6-flash-250615",
-    "doubao-seed-1.6": "doubao-seed-1-6-250615",
-    "doubao-seed-2.0-lite": "doubao-seed-2-0-lite-260428",
-    "doubao-seed-2.0-mini": "doubao-seed-2-0-mini-260428",
-    "doubao-seed-2.0-pro": "doubao-seed-2-0-pro-260215",
-    "deepseek-v3.2": "deepseek-v3-2-251201",
-    "deepseek-v3.1": "deepseek-v3-1-terminus",
-    "deepseek-v3": "deepseek-v3-241226",
-    "deepseek-r1": "deepseek-r1-250120"
-  }
-};
+const MODEL_ALIASES = core.MODEL_ALIASES || { volcano: {} };
 
 function uniqueValues(values) {
+  if (core.uniqueValues) {
+    return core.uniqueValues(values);
+  }
   return [...new Set(values.map(value => (value || "").trim()).filter(Boolean))];
 }
 
 function normalizeProviderModel(provider, model) {
+  if (core.normalizeProviderModel) {
+    return core.normalizeProviderModel(provider, model);
+  }
   const normalized = (model || "").trim();
   if (!normalized) {
     return "";
@@ -152,6 +109,50 @@ function getModelValue() {
   return normalizeProviderModel(provider, manualModel || selectedModel);
 }
 
+function setComposeModelOptions(provider, selectedComposeModel, models) {
+  const composeSelect = document.getElementById("composeModel");
+  const composeManual = document.getElementById("composeModelManual");
+  if (!composeSelect || !composeManual) {
+    return;
+  }
+
+  const normalizedSelected = normalizeProviderModel(provider, selectedComposeModel);
+  const presetList = core.getComposeModelPresets
+    ? core.getComposeModelPresets(provider)
+    : (MODEL_PRESETS[provider] || []);
+  const remoteCandidates = (models || []).filter(item =>
+    provider !== "volcano" || !(core.isVolcanoTranslationModel && core.isVolcanoTranslationModel(item))
+  );
+  const options = uniqueValues([
+    normalizedSelected,
+    ...remoteCandidates,
+    ...presetList
+  ]);
+
+  composeSelect.innerHTML = "";
+  const autoOption = document.createElement("option");
+  autoOption.value = "";
+  autoOption.textContent = "自动复用上方模型";
+  composeSelect.appendChild(autoOption);
+
+  options.forEach(modelName => {
+    const option = document.createElement("option");
+    option.value = modelName;
+    option.textContent = modelName;
+    composeSelect.appendChild(option);
+  });
+
+  composeSelect.value = normalizedSelected || "";
+  composeManual.value = "";
+}
+
+function getComposeModelValue() {
+  const composeManual = document.getElementById("composeModelManual")?.value.trim() || "";
+  const composeSelected = document.getElementById("composeModel")?.value.trim() || "";
+  const provider = document.getElementById("provider").value;
+  return normalizeProviderModel(provider, composeManual || composeSelected);
+}
+
 // Load saved settings
 async function loadSettings() {
   if (!extensionApi?.storage?.local) {
@@ -160,7 +161,7 @@ async function loadSettings() {
   }
 
   const result = await extensionApi.storage.local.get([
-    "provider", "apiUrl", "apiKey", "model", "targetLang", "systemPrompt", "notesIcon"
+    "provider", "apiUrl", "apiKey", "model", "composeModel", "targetLang", "systemPrompt", "notesIcon"
   ]);
 
   const provider = result.provider || "ollama";
@@ -169,9 +170,11 @@ async function loadSettings() {
   const config = PROVIDER_CONFIGS[provider];
   const savedModel = result.model || config.model;
   const model = normalizeProviderModel(provider, savedModel);
+  const composeModel = normalizeProviderModel(provider, result.composeModel || "");
   document.getElementById("apiUrl").value = result.apiUrl || config.apiUrl;
   document.getElementById("apiKey").value = result.apiKey || config.apiKey;
   setModelOptions(provider, model);
+  setComposeModelOptions(provider, composeModel);
   document.getElementById("targetLang").value = result.targetLang || "zh-CN";
   document.getElementById("notesIcon").value = result.notesIcon || "icons/notes.svg";
   document.getElementById("systemPrompt").value = result.systemPrompt || "";
@@ -191,15 +194,28 @@ function updateUIForProvider(provider) {
 
   // Show/hide model section based on provider
   const modelSection = document.getElementById("modelSection");
+  const composeModelSection = document.getElementById("composeModelSection");
   if (provider === "google" || provider === "libretranslate") {
     modelSection.style.display = "none";
+    if (composeModelSection) {
+      composeModelSection.style.display = "none";
+    }
   } else {
     modelSection.style.display = "block";
+    if (composeModelSection) {
+      composeModelSection.style.display = "block";
+    }
     document.getElementById("modelHint").textContent =
       provider === "ollama" ? "Ollama 默认模型: llama3.1" :
       provider === "volcano" ? "推荐翻译模型: doubao-seed-translation-250915；也可填写 Chat API Model ID 或 Endpoint ID" :
       provider === "aliyun" ? "例如: qwen-plus" :
       "模型名称";
+    const composeHint = document.getElementById("composeModelHint");
+    if (composeHint) {
+      composeHint.textContent = provider === "volcano"
+        ? `留空时自动复用上方模型；若上方为翻译专用模型，写信将自动回退至 ${core.DEFAULT_COMPOSE_MODELS?.volcano || "doubao-seed-2-0-lite-260428"}`
+        : "留空时自动复用上方模型，也可在此单独指定用于写信与润色的对话模型";
+    }
   }
 }
 
@@ -209,6 +225,7 @@ async function saveSettings() {
   const apiUrl = document.getElementById("apiUrl").value.trim();
   const apiKey = document.getElementById("apiKey").value.trim();
   const model = getModelValue();
+  const composeModel = getComposeModelValue();
   const targetLang = document.getElementById("targetLang").value;
   const notesIcon = document.getElementById("notesIcon").value;
   const systemPrompt = document.getElementById("systemPrompt").value.trim();
@@ -228,6 +245,7 @@ async function saveSettings() {
     apiUrl,
     apiKey,
     model,
+    composeModel,
     targetLang,
     notesIcon,
     systemPrompt
@@ -261,7 +279,9 @@ async function testConnection() {
 
     if (response.success) {
       if (response.models && response.models.length > 0) {
+        const currentComposeModel = getComposeModelValue();
         setModelOptions(provider, model || response.models[0], response.models);
+        setComposeModelOptions(provider, currentComposeModel, response.models);
         showStatus(
           response.warning
             ? `连接成功，已获取 ${response.models.length} 个模型；${response.warning}`
@@ -308,7 +328,9 @@ async function refreshModelList() {
     });
 
     if (response.success && response.models.length > 0) {
+      const currentComposeModel = getComposeModelValue();
       setModelOptions(provider, currentModel || response.models[0], response.models);
+      setComposeModelOptions(provider, currentComposeModel, response.models);
       showStatus(response.warning || `成功获取 ${response.models.length} 个模型`, "success");
     } else if (response.success) {
       showStatus("未获取到模型列表，请手动输入", "error");
@@ -327,6 +349,7 @@ document.getElementById("provider").addEventListener("change", (e) => {
   document.getElementById("apiUrl").value = config.apiUrl;
   document.getElementById("apiKey").value = config.apiKey;
   setModelOptions(provider, config.model);
+  setComposeModelOptions(provider, "");
   updateUIForProvider(provider);
 });
 

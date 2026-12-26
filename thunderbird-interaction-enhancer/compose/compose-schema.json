@@ -1,0 +1,100 @@
+[
+  {
+    "namespace": "composeAssistant",
+    "functions": [
+      {
+        "name": "init",
+        "type": "function",
+        "description": "Attach compose toolbar button and right-side AI assistant sidebar to compose windows",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "openSidebar",
+        "type": "function",
+        "description": "Open the right-side AI assistant sidebar for a compose tab or window",
+        "async": true,
+        "parameters": [
+          {
+            "name": "tabId",
+            "type": "integer",
+            "optional": true
+          },
+          {
+            "name": "payload",
+            "type": "object",
+            "additionalProperties": true,
+            "optional": true
+          }
+        ]
+      },
+      {
+        "name": "closeSidebar",
+        "type": "function",
+        "description": "Close the right-side AI assistant sidebar for a compose window",
+        "async": true,
+        "parameters": [
+          {
+            "name": "winId",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "name": "getEditorState",
+        "type": "function",
+        "description": "Read current selection, draft text (without quote/signature), subject and mode from the compose editor",
+        "async": true,
+        "parameters": [
+          {
+            "name": "winId",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "name": "applyTextToEditor",
+        "type": "function",
+        "description": "Insert or replace text/subject in the compose editor with native undo and quote/signature protection",
+        "async": true,
+        "parameters": [
+          {
+            "name": "winId",
+            "type": "string"
+          },
+          {
+            "name": "payload",
+            "type": "object",
+            "additionalProperties": true
+          }
+        ]
+      }
+    ],
+    "events": [
+      {
+        "name": "onSidebarCommand",
+        "type": "function",
+        "description": "Fired when the compose toolbar dropdown dispatches a command to the sidebar",
+        "parameters": [
+          {
+            "name": "detail",
+            "type": "object",
+            "additionalProperties": true
+          }
+        ]
+      },
+      {
+        "name": "onSelectionChanged",
+        "type": "function",
+        "description": "Fired when editor selection changes in a compose window with open sidebar",
+        "parameters": [
+          {
+            "name": "detail",
+            "type": "object",
+            "additionalProperties": true
+          }
+        ]
+      }
+    ]
+  }
+]

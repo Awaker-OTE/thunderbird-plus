@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 写信助手</title>
+  <link rel="stylesheet" href="assistant.css">
+</head>
+<body>
+  <div class="assistant-shell" id="assistant-shell">
+    <header class="topbar">
+      <div class="mode-segment" role="tablist" aria-label="助手模式">
+        <button class="segment-btn is-active" type="button" role="tab" data-mode="draft" aria-selected="true">起草</button>
+        <button class="segment-btn" type="button" role="tab" data-mode="polish" aria-selected="false">润色</button>
+        <button class="segment-btn" type="button" role="tab" data-mode="discuss" aria-selected="false">讨论</button>
+      </div>
+
+      <div class="topbar-actions">
+        <select id="model-select" class="model-select" title="切换当前写信模型" aria-label="选择写信模型"></select>
+        <button id="new-chat-btn" class="icon-btn" type="button" title="清空当前对话" aria-label="新对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+        </button>
+        <button id="close-sidebar-btn" class="icon-btn" type="button" title="收起侧边栏" aria-label="收起">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="config-banner" id="config-banner" hidden>
+      <span id="config-banner-text"></span>
+      <button id="open-options-btn" class="banner-action" type="button">打开设置</button>
+    </section>
+
+    <section class="context-bar" aria-label="上下文引用">
+      <div class="context-pills">
+        <div class="pill-group" id="original-pill-group" hidden>
+          <button id="toggle-original-btn" class="context-pill is-active" type="button" aria-pressed="true">
+            <span class="pill-dot"></span>
+            <span>原邮件</span>
+          </button>
+          <button id="preview-original-btn" class="pill-sub-btn" type="button" title="查看原邮件摘录" aria-label="预览原邮件">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"></path><circle cx="12" cy="12" r="2.5"></circle></svg>
+          </button>
+        </div>
+
+        <button id="toggle-thread-btn" class="context-pill" type="button" aria-pressed="false" hidden>
+          <span class="pill-dot"></span>
+          <span>往来历史</span>
+          <span id="thread-count-badge" class="pill-badge" hidden></span>
+        </button>
+
+        <button id="notes-picker-btn" class="context-pill" type="button" aria-expanded="false">
+          <span class="pill-dot"></span>
+          <span id="notes-pill-label">备忘录</span>
+          <span id="notes-count-badge" class="pill-badge" hidden></span>
+        </button>
+
+        <button id="selection-pill-btn" class="context-pill selection-pill" type="button" hidden>
+          <span id="selection-pill-text">已选 0 字</span>
+        </button>
+      </div>
+
+      <div id="original-preview" class="context-drawer" hidden>
+        <div class="drawer-head">
+          <strong id="original-preview-title">原邮件摘录</strong>
+          <button id="close-original-preview-btn" class="text-btn" type="button">收起</button>
+        </div>
+        <div id="original-preview-meta" class="preview-meta"></div>
+        <pre id="original-preview-body" class="preview-body"></pre>
+      </div>
+
+      <div id="notes-drawer" class="context-drawer" hidden>
+        <div class="drawer-head">
+          <strong>引用备忘录要点</strong>
+          <div class="drawer-head-actions">
+            <button id="select-related-notes-btn" class="text-btn" type="button" hidden>全选关联</button>
+            <button id="clear-notes-btn" class="text-btn" type="button" hidden>清空已选</button>
+            <button id="close-notes-drawer-btn" class="text-btn" type="button">完成</button>
+          </div>
+        </div>
+        <input id="notes-search-input" class="notes-search" type="search" placeholder="搜索备忘录标题或内容…">
+        <div id="notes-list" class="notes-list" role="list"></div>
+      </div>
+    </section>
+
+    <section class="controls-bar" aria-label="快捷选项">
+      <div id="draft-controls" class="control-row">
+        <label class="mini-select-wrap">
+          <span>语言</span>
+          <select id="language-select" class="mini-select">
+            <option value="follow">跟随原信</option>
+            <option value="zh">中文</option>
+            <option value="en">英文</option>
+            <option value="ja">日文</option>
+          </select>
+        </label>
+        <label class="mini-select-wrap">
+          <span>语气</span>
+          <select id="tone-select" class="mini-select">
+            <option value="professional">专业</option>
+            <option value="concise">简洁</option>
+            <option value="friendly">亲切</option>
+            <option value="tactful">委婉</option>
+            <option value="firm">坚定</option>
+          </select>
+        </label>
+        <label class="mini-select-wrap">
+          <span>长度</span>
+          <select id="length-select" class="mini-select">
+            <option value="short">简短</option>
+            <option value="medium" selected>适中</option>
+            <option value="detailed">详细</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="polish-controls" class="chip-row" hidden>
+        <button class="action-chip" type="button" data-polish="polish">润色</button>
+        <button class="action-chip" type="button" data-polish="proofread">纠错</button>
+        <button class="action-chip" type="button" data-polish="formal">更正式</button>
+        <button class="action-chip" type="button" data-polish="concise">更简洁</button>
+        <button class="action-chip" type="button" data-polish="tactful">更委婉</button>
+        <button class="action-chip" type="button" data-polish="translate_en">译为英文</button>
+        <button class="action-chip" type="button" data-polish="translate_zh">译为中文</button>
+      </div>
+
+      <div id="discuss-controls" class="chip-row" hidden>
+        <button class="action-chip" type="button" data-discuss="analyze">提炼要点</button>
+        <button class="action-chip" type="button" data-discuss="risks">排查风险</button>
+        <button class="action-chip" type="button" data-discuss="strategy">回复思路</button>
+      </div>
+    </section>
+
+    <main id="chat-feed" class="chat-feed"></main>
+
+    <footer class="composer-bar">
+      <div class="input-island">
+        <textarea id="prompt-input" rows="2" placeholder="输入回复意图、修改意见或想讨论的问题…"></textarea>
+        <div class="input-footer">
+          <span id="input-hint" class="input-meta">Enter 发送 · Shift+Enter 换行</span>
+          <div class="input-buttons">
+            <button id="stop-btn" class="send-btn is-danger" type="button" hidden>停止</button>
+            <button id="send-btn" class="send-btn is-primary" type="button">发送</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script src="compose-core.js"></script>
+  <script src="assistant.js"></script>
+</body>
+</html>
